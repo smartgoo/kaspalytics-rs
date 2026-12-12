@@ -6,7 +6,7 @@ use crate::ingest::model::{CacheTransaction, PruningBatch};
 use chrono::{DateTime, Utc};
 use insert::*;
 use kaspalytics_utils::log::LogTarget;
-use log::{debug, info};
+use log::{debug, error, info};
 use model::DbNotableTx;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -208,6 +208,72 @@ fn ceil_to_next_minute_ms(block_time_ms: u64) -> u64 {
     }
 }
 
+/// One flushed address-activity minute: (minute bucket, [(address, tx_count, total_spent)]).
+type AddrFlush = (DateTime<Utc>, Vec<(String, u64, u64)>);
+
+/// Max attempts for a DB write before giving up. With the backoff below this
+/// covers roughly 10 minutes, enough to ride out a Postgres restart (e.g. by
+/// needrestart after a library upgrade) without masking a persistent failure.
+const DB_RETRY_MAX_ATTEMPTS: u32 = 25;
+const DB_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Run `op` until it succeeds, retrying with exponential backoff. Panics after
+/// `DB_RETRY_MAX_ATTEMPTS` so a persistent failure still stops the daemon and
+/// triggers the failure email, as before.
+async fn retry_db<F, Fut>(what: &str, mut op: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut backoff = Duration::from_millis(500);
+    for attempt in 1..=DB_RETRY_MAX_ATTEMPTS {
+        match op().await {
+            Ok(()) => {
+                if attempt > 1 {
+                    info!(
+                        target: LogTarget::Daemon.as_str(),
+                        "Writer: {} succeeded on attempt {}", what, attempt
+                    );
+                }
+                return;
+            }
+            Err(e) if attempt == DB_RETRY_MAX_ATTEMPTS => {
+                panic!(
+                    "Writer: {} failed after {} attempts: {}",
+                    what, DB_RETRY_MAX_ATTEMPTS, e
+                );
+            }
+            Err(e) => {
+                error!(
+                    target: LogTarget::Daemon.as_str(),
+                    "Writer: {} failed (attempt {}/{}), retrying in {:?}: {}",
+                    what, attempt, DB_RETRY_MAX_ATTEMPTS, backoff, e
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(DB_RETRY_MAX_BACKOFF);
+            }
+        }
+    }
+}
+
+/// Write one batch's rows in a single transaction.
+async fn write_batch(
+    pool: &PgPool,
+    notable_insert: &[DbNotableTx],
+    notable_delete: &[Vec<u8>],
+    protocol_rows: &[(DateTime<Utc>, i32, i64, i64)],
+    addr_flushes: &[AddrFlush],
+) -> Result<(), sqlx::Error> {
+    let mut db_tx = pool.begin().await?;
+    insert_notable_transactions(notable_insert, &mut db_tx).await?;
+    delete_notable_transactions(notable_delete, &mut db_tx).await?;
+    upsert_protocol_activity_minutely(protocol_rows, &mut db_tx).await?;
+    for (bucket, addr_rows) in addr_flushes {
+        upsert_address_activity_minutely(*bucket, addr_rows, &mut db_tx).await?;
+    }
+    db_tx.commit().await
+}
+
 impl Writer {
     pub async fn handle(&mut self, batch: PruningBatch) {
         let start = Instant::now();
@@ -229,9 +295,11 @@ impl Writer {
                 let cutoff_ms = ceil_to_next_minute_ms(earliest);
                 let cutoff_dt = DateTime::<Utc>::from_timestamp_millis(cutoff_ms as i64).unwrap();
 
-                delete_minutely_rows_from(cutoff_dt, &self.pg_pool)
-                    .await
-                    .unwrap();
+                let pool = &self.pg_pool;
+                retry_db("delete stale minutely rows", || {
+                    delete_minutely_rows_from(cutoff_dt, pool)
+                })
+                .await;
 
                 self.resync_cutoff_ms = Some(cutoff_ms);
 
@@ -317,26 +385,31 @@ impl Writer {
 
         // ── 4. Write to DB in one transaction ────────────────────────────────
         let insert_start = start.elapsed().as_millis();
-        let mut db_tx = self.pg_pool.begin().await.unwrap();
+        let addr_flushes: Vec<AddrFlush> = addr_flushes
+            .into_iter()
+            .map(|(minute_ms, rows)| {
+                (
+                    DateTime::<Utc>::from_timestamp_millis(minute_ms as i64).unwrap(),
+                    rows,
+                )
+            })
+            .collect();
 
-        insert_notable_transactions(&notable_insert, &mut db_tx)
-            .await
-            .unwrap();
-        delete_notable_transactions(&notable_delete, &mut db_tx)
-            .await
-            .unwrap();
-        upsert_protocol_activity_minutely(&protocol_rows, &mut db_tx)
-            .await
-            .unwrap();
-
-        for (minute_ms, addr_rows) in addr_flushes {
-            let bucket = DateTime::<Utc>::from_timestamp_millis(minute_ms as i64).unwrap();
-            upsert_address_activity_minutely(bucket, &addr_rows, &mut db_tx)
-                .await
-                .unwrap();
-        }
-
-        db_tx.commit().await.unwrap();
+        // In-memory state (notable tracker, address window) has already advanced
+        // for this batch, so on a transient DB error we retry the same rows rather
+        // than dropping them. A whole-transaction retry is safe because a failed
+        // transaction is rolled back.
+        let pool = &self.pg_pool;
+        retry_db("write batch", || {
+            write_batch(
+                pool,
+                &notable_insert,
+                &notable_delete,
+                &protocol_rows,
+                &addr_flushes,
+            )
+        })
+        .await;
         let insert_end = start.elapsed().as_millis() - insert_start;
 
         let duration_ms = start.elapsed().as_millis() as u64;
