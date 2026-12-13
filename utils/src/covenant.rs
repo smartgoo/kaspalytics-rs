@@ -187,6 +187,7 @@ pub fn tally_covenant_metrics<'a>(
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // Fixtures mirror on-chain scripts using deprecated ZK opcodes.
 mod tests {
     use super::*;
     use kaspa_consensus_core::tx::ScriptPublicKey;

@@ -473,11 +473,10 @@ impl Writer {
                     "Writer Monitor (last {}s): Inserted {} batch(s). Avg batch insert time {}ms",
                     interval_duration.as_secs(),
                     stats.batches_processed,
-                    if stats.batches_processed > 0 {
-                        stats.total_handle_duration_ms / stats.batches_processed
-                    } else {
-                        0
-                    }
+                    stats
+                        .total_handle_duration_ms
+                        .checked_div(stats.batches_processed)
+                        .unwrap_or(0)
                 );
 
                 stats.batches_processed = 0;

@@ -1,7 +1,7 @@
+use super::utxo_key::UtxoWithDaa;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use kaspa_database::db::DB;
 use kaspa_rpc_core::api::rpc::RpcApi;
-use kaspa_utxoindex::model::CompactUtxoEntry;
 use kaspa_utxoindex::stores::store_manager::Store;
 use kaspa_wrpc_client::KaspaRpcClient;
 use kaspalytics_utils::log::LogTarget;
@@ -125,7 +125,7 @@ impl UtxoAgeAnalysis {
 }
 
 impl UtxoAgeAnalysis {
-    async fn process_batch(&mut self, now: u128, utxos: Vec<CompactUtxoEntry>) {
+    async fn process_batch(&mut self, now: u128, utxos: Vec<UtxoWithDaa>) {
         let mut daas: Vec<u64> = utxos.iter().map(|utxo| utxo.block_daa_score).collect();
         daas.sort_unstable();
         daas.dedup();
@@ -323,14 +323,14 @@ impl UtxoAgeAnalysis {
         let mut utxos = vec![];
 
         for c in store.utxos_by_script_public_key_store.access.iterator() {
-            let (_, utxo) = c.unwrap();
+            let (key, utxo) = c.unwrap();
 
             // Skip dust UTXOs
             if utxo.amount <= 1000 {
                 continue;
             }
 
-            utxos.push(utxo);
+            utxos.push(UtxoWithDaa::from_db(&key, &utxo));
 
             if utxos.len() >= 100_000 {
                 self.process_batch(now, utxos.clone()).await;

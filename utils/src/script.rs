@@ -48,6 +48,7 @@ const UNKNOWN202_OPCODE: u8 = codes::OpUnknown202;
 /// Byte value of the ZK precompile opcode (`OpZkPrecompile`). It is covenant-
 /// gated like the introspection opcodes but sits below their range (`0xa6` vs
 /// `0xb2..=0xd6`), so it is tracked separately.
+#[allow(deprecated)] // Observed on-chain only; we never build scripts with it.
 pub const ZK_PRECOMPILE_OPCODE: u8 = codes::OpZkPrecompile;
 
 /// ZK proof-system tag bytes, sourced from kaspa-txscript so they stay in sync
@@ -57,6 +58,7 @@ pub const ZK_PRECOMPILE_OPCODE: u8 = codes::OpZkPrecompile;
 /// signature script (the push immediately before the redeem-script push); a
 /// non-standard script may instead push the tag inline right before the opcode.
 pub const ZK_TAG_GROTH16: u8 = ZkTag::Groth16 as u8; // 0x20
+#[allow(deprecated)] // Observed on-chain only.
 pub const ZK_TAG_R0SUCCINCT: u8 = ZkTag::R0Succinct as u8; // 0x21
 
 /// Byte value of the chain-block sequencing-commitment opcode

@@ -8,8 +8,8 @@ use kaspa_consensus_core::Hash;
 use kaspa_database::prelude::DB;
 use kaspa_rpc_core::api::rpc::RpcApi;
 use kaspa_txscript::extract_script_pub_key_address;
-use kaspa_utxoindex::stores::indexed_utxos::{
-    ScriptPublicKeyBucket, TRANSACTION_OUTPOINT_KEY_SIZE,
+use kaspa_utxoindex::stores::script_public_keys::{
+    ScriptPublicKeyBucket, DAA_SCORE_KEY_SIZE, TRANSACTION_OUTPOINT_KEY_SIZE,
 };
 use kaspa_utxoindex::stores::store_manager::Store;
 use kaspa_wrpc_client::KaspaRpcClient;
@@ -288,8 +288,10 @@ impl UtxoBasedPipeline {
                 continue;
             }
 
-            let script_public_key_bucket =
-                ScriptPublicKeyBucket(key[..key.len() - TRANSACTION_OUTPOINT_KEY_SIZE].to_vec());
+            // Key layout: script_public_key_bucket | daa_score (u64) | transaction_outpoint
+            let script_public_key_bucket = ScriptPublicKeyBucket(
+                key[..key.len() - DAA_SCORE_KEY_SIZE - TRANSACTION_OUTPOINT_KEY_SIZE].to_vec(),
+            );
             let script_public_key = ScriptPublicKey::from(script_public_key_bucket);
 
             let address = match extract_script_pub_key_address(&script_public_key, Prefix::Mainnet)
